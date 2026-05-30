@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,6 +18,30 @@ import (
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/ml"
 )
+
+// gpuFnSwapper wraps a getGpuFn with a mutex so the function can be
+// safely swapped from the test goroutine while the scheduler reads it.
+type gpuFnSwapper struct {
+	mu sync.Mutex
+	fn func(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.DeviceInfo
+}
+
+func newGpuFnSwapper(fn func(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.DeviceInfo) *gpuFnSwapper {
+	return &gpuFnSwapper{fn: fn}
+}
+
+func (g *gpuFnSwapper) call(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.DeviceInfo {
+	g.mu.Lock()
+	fn := g.fn
+	g.mu.Unlock()
+	return fn(ctx, runners)
+}
+
+func (g *gpuFnSwapper) set(fn func(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.DeviceInfo) {
+	g.mu.Lock()
+	g.fn = fn
+	g.mu.Unlock()
+}
 
 func TestMain(m *testing.M) {
 	os.Setenv("OLLAMA_DEBUG", "1")
@@ -240,7 +265,8 @@ func TestSchedRequestsSimpleReloadSameModel(t *testing.T) {
 	defer done()
 	s := InitScheduler(ctx)
 	s.waitForRecovery = 10 * time.Millisecond
-	s.getGpuFn = getGpuFn
+	gpuSwapper := newGpuFnSwapper(getGpuFn)
+	s.getGpuFn = gpuSwapper.call
 	s.getSystemInfoFn = getSystemInfoFn
 	a := newScenarioRequest(t, ctx, "ollama-model-1", 10, &api.Duration{Duration: 5 * time.Millisecond}, nil)
 	b := newScenarioRequest(t, ctx, "ollama-model-1", 20, &api.Duration{Duration: 5 * time.Millisecond}, nil)
@@ -273,13 +299,13 @@ func TestSchedRequestsSimpleReloadSameModel(t *testing.T) {
 	a.ctxDone()
 	// Report recovered VRAM usage
 	time.Sleep(1 * time.Millisecond)
-	s.getGpuFn = func(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.DeviceInfo {
+	gpuSwapper.set(func(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.DeviceInfo {
 		slog.Info("altered getGpuFn called")
 		g := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "Metal"}}
 		g.TotalMemory = 24 * format.GigaByte
 		g.FreeMemory = 24 * format.GigaByte
 		return []ml.DeviceInfo{g}
-	}
+	})
 	select {
 	case resp := <-b.req.successCh:
 		require.Equal(t, resp.llama, b.srv)
@@ -298,7 +324,8 @@ func TestSchedRequestsMultipleLoadedModels(t *testing.T) {
 	defer done()
 	s := InitScheduler(ctx)
 	s.waitForRecovery = 10 * time.Millisecond
-	s.getGpuFn = getGpuFn // 1 Metal GPU
+	gpuSwapper := newGpuFnSwapper(getGpuFn)
+	s.getGpuFn = gpuSwapper.call // 1 Metal GPU
 	s.getSystemInfoFn = getSystemInfoFn
 
 	// Multiple loaded models
@@ -384,12 +411,12 @@ func TestSchedRequestsMultipleLoadedModels(t *testing.T) {
 	b.ctxDone()
 	// Report recovered VRAM usage so scheduler will finish waiting and unload
 	time.Sleep(1 * time.Millisecond)
-	s.getGpuFn = func(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.DeviceInfo {
+	gpuSwapper.set(func(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.DeviceInfo {
 		g := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "Metal"}}
 		g.TotalMemory = 24 * format.GigaByte
 		g.FreeMemory = 24 * format.GigaByte
 		return []ml.DeviceInfo{g}
-	}
+	})
 	select {
 	case resp := <-d.req.successCh:
 		require.Equal(t, resp.llama, d.srv)

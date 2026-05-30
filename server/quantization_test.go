@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	fsggml "github.com/ollama/ollama/fs/ggml"
@@ -444,10 +445,9 @@ func TestQuantizeModel(t *testing.T) {
 			if err != nil {
 				t.Fatal(err.Error())
 			}
-			progressCalled := false
+			var progressCalled atomic.Bool
 			progress := func(n uint64) {
-				// fmt.Fprintf(os.Stderr, "progress: %f\n", p)
-				progressCalled = true
+				progressCalled.Store(true)
 			}
 			tmp, err := os.CreateTemp(t.TempDir(), tt.name+".out")
 			if err != nil {
@@ -469,7 +469,7 @@ func TestQuantizeModel(t *testing.T) {
 			if err != nil {
 				t.Fatalf("error during quantize: %s", err)
 			}
-			if !progressCalled {
+			if !progressCalled.Load() {
 				t.Fatalf("progress was not reported")
 			}
 			// Now attempt to load it back and make sure types match expected
